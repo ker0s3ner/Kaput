@@ -60,3 +60,8 @@ Thumbs.db
 .env
 config.local.conf
 credentials.txt
+
+# Local tooling / chat exports
+.cloud-attachments/
+.freebuff/
+CHAT_TRANSCRIPT.md

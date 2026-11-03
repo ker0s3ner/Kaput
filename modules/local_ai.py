@@ -138,11 +138,6 @@ def _build_prompt(data: dict) -> str:
         lines.append(f"Email reputation: {rep['reputation']} | suspicious: {rep.get('suspicious',False)}")
     if rep.get("profiles"):
         lines.append(f"Email seen on profiles: {', '.join(rep['profiles'])}")
-    paste_hits = intel.get("paste_hits", [])
-    if paste_hits:
-        lines.append(f"Found in {len(paste_hits)} paste/leak site(s): " +
-                     " | ".join(h.get("url","") for h in paste_hits[:4]))
-
     lines += [
         "",
         "=== REPORT (write it now) ===",

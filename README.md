@@ -8,7 +8,9 @@ other utilities in one terminal application.
 The project is a collection of modules at different stages of development. Some
 features perform real network or local operations; others are demonstrations,
 stubs, or incomplete integrations. Treat results as unverified and review the
-relevant implementation before relying on a tool.
+relevant implementation before relying on a tool. Reconnaissance reports
+publicly observable profile evidence, not proof that a person owns an account,
+and does not collect passwords or paste contents.
 
 ## Requirements
 
@@ -52,9 +54,9 @@ The current main menu contains these sections:
 
 | Section | Examples of functionality in the repository |
 | --- | --- |
-| Reconnaissance | Combined lookup, WHOIS, DNS and reverse DNS lookups, GeoIP, and contact or profile searches |
+| Reconnaissance | Combined lookup, WHOIS, DNS and reverse DNS lookups, GeoIP, and public contact or profile searches |
 | Scanning | TCP and UDP port checks, service detection, host discovery, and enumeration |
-| Exploitation | Exploit reference data, vulnerability matching, and device/payload demonstrations |
+| Exploitation | Local exploit reference data, vulnerability matching, and device/payload demonstrations |
 | Network Tools | Network mapping, packet capture, HTTP parameter checks, and network utilities |
 | Brute Force | SSH, FTP, web-form, and hash-cracking modules |
 | Crypto Tools | Hash generation, text encryption/decryption, and encoding |

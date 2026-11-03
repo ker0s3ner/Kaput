@@ -1,0 +1,7 @@
+{
+  "ai_model": "gemma4:e4b",
+  "current_target": "",
+  "wordlist_path": "/usr/share/wordlists/rockyou.txt",
+  "network_iface": "eth0",
+  "proxy": ""
+}

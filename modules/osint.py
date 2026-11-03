@@ -128,7 +128,7 @@ def _check_platform(platform, url_template, check_rule, username, timeout=8,
 
         detail = _extract_profile_detail(platform, r.text, username) if found else None
         return (platform, show_url, found, detail)
-    except Exception:
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
         return (platform, show_url, None, None)
 
 
@@ -616,18 +616,12 @@ class SmartPersonLookup:
             except Exception:
                 pass
 
-        # Person: paste-site leak search
+        # Do not search paste sites or collect leaked credentials. Public
+        # profile and breach metadata are the only supported enrichment.
         if query_type in ("username", "name", "email"):
             if on_result:
                 on_result("__status__", "", None, None, "",
-                          "Scanning paste sites for leaked data…")
-            try:
-                from .intel import paste_search
-                hits = paste_search(query)
-                if hits:
-                    intel_data["paste_hits"] = hits
-            except Exception:
-                pass
+                          "Credential and paste-content collection is disabled")
 
         # Extract contacts from all gathered profile data
         contacts = self._extract_contacts(all_found)
@@ -642,6 +636,7 @@ class SmartPersonLookup:
             "found":             sorted(all_found, key=lambda x: x["platform"]),
             "not_found":         [{"platform": p} for p in sorted(all_platform_names)
                                   if p not in found_platforms],
+            "unavailable": sweep.get("unavailable", []),
             "errors":            [],
             "total":             get_platform_count(),
             "contacts":          contacts,
@@ -656,6 +651,7 @@ class SmartPersonLookup:
         from .platforms import get_platforms
         all_platforms = get_platforms()   # merged Sherlock + our deep-scrapers
         seen_results  = {}
+        unavailable = {}
 
         for username, confidence in candidates:
             with ThreadPoolExecutor(max_workers=30) as pool:
@@ -684,6 +680,7 @@ class SmartPersonLookup:
                         if on_result:
                             on_result(platform, url, found, detail, username, confidence)
                     elif found is None:
+                        unavailable[platform] = url
                         if on_result:
                             on_result(platform, url, found, detail, username, confidence)
 
@@ -693,6 +690,11 @@ class SmartPersonLookup:
             "found":     found,
             "not_found": [{"platform": p} for p in sorted(all_platforms.keys())
                           if p not in found_platforms],
+            "unavailable": [
+                {"platform": p, "url": unavailable[p]}
+                for p in sorted(unavailable)
+                if p not in found_platforms
+            ],
         }
 
     # ── cascade helpers ─────────────────────────────────────────────────────

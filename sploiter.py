@@ -425,9 +425,15 @@ class PentestTerminal:
         exploits = self.exploit_db.search(keyword)
         
         if exploits:
-            print(f"\n{Fore.GREEN}[+] Exploits Found:{Style.RESET_ALL}")
+            print(f"\n{Fore.GREEN}[+] Matching vulnerability references:{Style.RESET_ALL}")
+            print(f"{Fore.YELLOW}[!] These are references only; a match does not prove the target is affected or exploitable.{Style.RESET_ALL}")
             for exploit in exploits[:10]:
-                print(f"    {exploit}")
+                cve = exploit.get("cve", "no CVE")
+                software = exploit.get("software", "unknown software")
+                vulnerability = exploit.get("vulnerability", "unspecified vulnerability")
+                print(f"    [{cve}] {software} - {vulnerability}")
+                if exploit.get("reference_url"):
+                    print(f"       {Fore.LIGHTBLACK_EX}{exploit['reference_url']}{Style.RESET_ALL}")
         else:
             print(f"{Fore.YELLOW}[*] No exploits found{Style.RESET_ALL}")
         
