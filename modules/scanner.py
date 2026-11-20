@@ -1,9 +1,9 @@
 """Port scanning and service detection modules"""
 
 import socket
-import threading
 import struct
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from .utils import NetworkUtils, ColorPrinter
 
@@ -14,6 +14,7 @@ class PortScanner:
     def __init__(self, timeout=2):
         self.timeout = timeout
         self.results = {}
+        self._lock = threading.Lock()
         
     def udp_scan(self, target, port_range, threads=50):
         """Perform UDP port scan
@@ -61,24 +62,8 @@ class PortScanner:
         self.results = {}
         
         ColorPrinter.info(f"Stealth scanning {len(ports)} ports on {target}")
-        ColorPrinter.warning("Note: Stealth scans require root privileges")
-        
-        # For demonstration, we'll simulate the behavior
-        # In production, this would use raw sockets
-        with ThreadPoolExecutor(max_workers=threads) as executor:
-            futures = {
-                executor.submit(self._simulate_stealth_scan, target, port): port 
-                for port in ports
-            }
-            
-            completed = 0
-            for future in as_completed(futures):
-                completed += 1
-                if completed % 10 == 0 or completed == len(ports):
-                    print(f"    Progress: {completed}/{len(ports)}", end='\r')
-        
-        print()
-        return self.results
+        ColorPrinter.warning("Raw SYN scanning is not implemented; using a TCP connect scan with explicit results.")
+        return self.scan(target, port_range, threads=threads)
     
     def scan(self, target, port_range, threads=50):
         """Scan target for open ports
@@ -119,8 +104,8 @@ class PortScanner:
             result = sock.connect_ex((target, port))
             sock.close()
             
-            if result == 0:
-                self.results[port] = 'open'
+            with self._lock:
+                self.results[port] = 'open' if result == 0 else 'closed'
             
         except socket.gaierror:
             ColorPrinter.error(f"Hostname {target} could not be resolved")
@@ -139,35 +124,18 @@ class PortScanner:
             # Try to receive response
             try:
                 data, addr = sock.recvfrom(1024)
-                self.results[port] = 'open'
+                with self._lock:
+                    self.results[port] = 'open'
             except socket.timeout:
                 # Timeout usually means port is open but not responding
-                self.results[port] = 'open|filtered'
+                with self._lock:
+                    self.results[port] = 'open|filtered'
             
             sock.close()
         except Exception as e:
             # Most UDP ports will timeout, which is normal
-            self.results[port] = 'closed'
-    
-    def _simulate_stealth_scan(self, target, port):
-        """Simulate stealth SYN scan behavior"""
-        # This is a simulation - real stealth scanning requires raw sockets
-        # and root privileges
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(0.5)  # Short timeout for stealth effect
-            result = sock.connect_ex((target, port))
-            sock.close()
-            
-            # Simulate different responses
-            if result == 0:
-                self.results[port] = 'open'
-            elif result == 111:  # Connection refused
+            with self._lock:
                 self.results[port] = 'closed'
-            else:
-                self.results[port] = 'filtered'
-        except:
-            self.results[port] = 'filtered'
 
 
 class ServiceDetector:
@@ -210,13 +178,12 @@ class ServiceDetector:
             
             # Send service-specific probes for better identification
             service_probes = {
-                21: b'USER anonymous\r\n',
                 22: b'',
                 23: b'',
                 25: b'EHLO test\r\n',
                 80: b'GET / HTTP/1.0\r\n\r\n',
-                110: b'USER test\r\n',
-                143: b'a001 LOGIN user pass\r\n',
+                110: b'',
+                143: b'',
                 443: b'GET / HTTP/1.0\r\n\r\n',
                 3306: b'\x4a\x00\x00\x00\x0a',
                 5432: b'\x00\x00\x00\x08\x04\xd2\x16\x2f',

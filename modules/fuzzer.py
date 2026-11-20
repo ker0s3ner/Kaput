@@ -5,6 +5,8 @@ import socket
 import time
 import random
 import string
+import threading
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from concurrent.futures import ThreadPoolExecutor
 from .utils import ColorPrinter
 
@@ -15,6 +17,7 @@ class WebFuzzer:
     def __init__(self):
         self.session = requests.Session()
         self.found_issues = []
+        self._lock = threading.Lock()
     
     def fuzz_endpoints(self, base_url, wordlist=None, extensions=None):
         """Fuzz web endpoints/directories
@@ -27,6 +30,8 @@ class WebFuzzer:
         Returns:
             List of discovered endpoints
         """
+        from .utils import NetworkUtils
+        base_url = NetworkUtils.validate_url(base_url)
         discovered = []
         ColorPrinter.info(f"Fuzzing endpoints for {base_url}")
         
@@ -44,6 +49,8 @@ class WebFuzzer:
         if not extensions:
             extensions = ['', '.php', '.html', '.asp', '.aspx', '.jsp', '.cgi']
         
+        wordlist = list(wordlist)[:2000]
+        extensions = list(extensions)[:20]
         total_tests = len(wordlist) * len(extensions)
         ColorPrinter.info(f"Testing {total_tests} combinations")
         
@@ -54,11 +61,12 @@ class WebFuzzer:
                 
                 # Interesting responses (not 404)
                 if response.status_code != 404:
-                    discovered.append({
-                        'url': url,
-                        'status_code': response.status_code,
-                        'size': len(response.content)
-                    })
+                    with self._lock:
+                        discovered.append({
+                            'url': url,
+                            'status_code': response.status_code,
+                            'size': len(response.content)
+                        })
                     print(f"  [{response.status_code}] {url}")
                     
             except Exception:
@@ -87,46 +95,51 @@ class WebFuzzer:
         Returns:
             List of potential vulnerabilities
         """
+        from .utils import NetworkUtils
+        url = NetworkUtils.validate_url(url)
         vulnerabilities = []
         ColorPrinter.info(f"Fuzzing parameters for {url}")
         
+        parsed = urlparse(url)
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
         if not param_names:
             # Extract parameters from URL
             from urllib.parse import urlparse, parse_qs
-            parsed = urlparse(url)
             param_names = list(parse_qs(parsed.query).keys()) if parsed.query else ['id', 'page', 'file']
         
         # Payloads for different vulnerability types
         payloads = {
-            'sql_injection': ["'", "1' OR '1'='1", "'; DROP TABLE users--"],
-            'xss': ["<script>alert('XSS')</script>", "<img src=x onerror=alert('XSS')>"],
+            'sql_injection': ["'", '"'],
+            'xss': ['kaput-xss-probe-7f3a'],
             'lfi': ["../../../etc/passwd", "../../../../windows/system32/drivers/etc/hosts"],
-            'command_injection': ["; ls", "| cat /etc/passwd", "&& whoami"]
+            'command_injection': ['kaput-command-probe-7f3a']
         }
         
         for param in param_names:
             for vuln_type, payload_list in payloads.items():
                 for payload in payload_list:
-                    test_url = url.replace(f"{param}=", f"{param}={payload}")
+                    updated = [(key, payload if key == param else value) for key, value in pairs]
+                    test_url = urlunparse(parsed._replace(query=urlencode(updated)))
                     try:
                         response = self.session.get(test_url, timeout=5)
                         
                         # Simple heuristics for detection
                         indicators = {
                             'sql_injection': ['mysql', 'syntax error', 'unclosed quotation'],
-                            'xss': ['<script>', 'onerror=', 'alert('],
+                            'xss': ['kaput-xss-probe-7f3a'],
                             'lfi': ['root:x:', 'bin/bash', '[boot loader]'],
                             'command_injection': ['uid=', 'gid=', 'Permission denied']
                         }
                         
                         content = response.text.lower()
                         if any(indicator in content for indicator in indicators[vuln_type]):
-                            vulnerabilities.append({
-                                'parameter': param,
-                                'type': vuln_type,
-                                'payload': payload,
-                                'url': test_url
-                            })
+                            with self._lock:
+                                vulnerabilities.append({
+                                    'parameter': param,
+                                    'type': vuln_type,
+                                    'payload': payload,
+                                    'url': test_url
+                                })
                             ColorPrinter.success(f"Potential {vuln_type} in {param}")
                             
                     except Exception:

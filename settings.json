@@ -1,5 +1,5 @@
 {
-  "ai_model": "gemma4:e4b",
+  "ai_model": "R4C3R/qwen2.5-coder-7b-instruct-heretic:q4_k_m",
   "current_target": "",
   "wordlist_path": "/usr/share/wordlists/rockyou.txt",
   "network_iface": "eth0",

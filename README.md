@@ -73,14 +73,23 @@ machine; Ollama is optional and is not installed by `requirements.txt`.
 
 ### Implementation status
 
-The menu is not a guarantee that every item performs the action its label
-suggests. Some handlers are functional integrations, while others return
-placeholder output or simulate behavior. For example, the SYN-style scan is
-explicitly simulated; some payload and post-exploitation screens report
-success without carrying out the described operation. Check the relevant
-handler and module before using a result or assuming an action occurred.
+The core reconnaissance, DNS, TCP/UDP scanning, service banners, crawling,
+bounded web fuzzing, OSINT lookups, cryptographic helpers, and evidence-based
+CVE matching paths perform real work and return explicit results. Results are
+observations rather than proof of exploitability. Raw SYN scanning, traffic
+flooding, persistence, exfiltration, credential attacks, and payload or malware
+generation are not presented as successful operations; the interactive UI either
+routes to a safe alternative or reports that the capability is not implemented.
 
-There is no automated test suite in the repository at this time.
+The person/username OSINT report is deliberately bounded: it checks up to 40
+configured public platforms, follows at most one public bio-link hop, captures
+only page-exposed profile/post metadata, supports an optional date window, and
+includes source URLs and confidence scores. Username lookups now also expose
+public names, source-attributed alias usernames, and public contact strings
+observed in profile metadata. These are observations, not identity proof. It
+does not collect credentials, paste contents, private pages, or breach contents.
+
+Run the regression checks with `python3 -m unittest discover -s tests -v`.
 
 ## Repository layout
 
@@ -91,6 +100,7 @@ There is no automated test suite in the repository at this time.
 ├── patch_handlers.py         # Source-editing utility
 ├── config.conf               # Example settings; not loaded by the main app
 ├── requirements.txt          # Python dependencies
+├── tests/test_core.py        # Regression tests
 ├── modules/
 │   ├── bruteforce.py
 │   ├── crypto_tools.py
@@ -104,6 +114,7 @@ There is no automated test suite in the repository at this time.
 │   ├── network_tools.py
 │   ├── osint.py
 │   ├── platforms.py
+│   ├── _sherlock_cache.json  # Cached platform list for username lookups
 │   ├── recon.py
 │   ├── scanner.py
 │   ├── utils.py

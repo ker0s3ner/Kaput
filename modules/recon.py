@@ -4,7 +4,7 @@ import socket
 import subprocess
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from .utils import NetworkUtils, ColorPrinter
 
 
@@ -28,9 +28,16 @@ class NetworkRecon:
             import ipaddress
             network_obj = ipaddress.ip_network(network, strict=False)
             
-            for ip in network_obj.hosts():
-                if NetworkRecon._ping_host(str(ip)):
-                    active_hosts.append(str(ip))
+            # Parallel discovery keeps small authorized ranges practical while
+            # avoiding the sequential timeout that made the old implementation
+            # appear hung on /24 networks.
+            addresses = [str(ip) for ip in network_obj.hosts()]
+            with ThreadPoolExecutor(max_workers=min(64, max(1, len(addresses)))) as pool:
+                futures = {pool.submit(NetworkRecon._ping_host, ip): ip for ip in addresses}
+                for future in as_completed(futures):
+                    if future.result():
+                        active_hosts.append(futures[future])
+            active_hosts.sort(key=lambda value: ipaddress.ip_address(value))
             
         except Exception as e:
             ColorPrinter.error(f"Error discovering hosts: {str(e)}")
@@ -42,8 +49,11 @@ class NetworkRecon:
         """Ping a single host"""
         try:
             # Use ping command
+            ping_args = ['ping', '-c', '1', '-W', '1', ip]
+            if sys.platform == 'darwin':
+                ping_args = ['ping', '-c', '1', '-W', '1000', ip]
             result = subprocess.run(
-                ['ping', '-c', '1', '-W', '1', ip],
+                ping_args,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=2
@@ -120,5 +130,5 @@ class DNSEnum:
         try:
             hostname = socket.gethostbyaddr(ip)[0]
             return hostname
-        except socket.herror:
+        except (socket.herror, socket.gaierror, TimeoutError):
             return "Unknown"

@@ -24,8 +24,7 @@ class HTTPFlood:
             threads: Number of concurrent threads
             duration: Duration in seconds
         """
-        self.running = True
-        self.requests_sent = 0
+        raise ValueError("HTTP flood is intentionally disabled. Use a load-testing tool with an explicit rate limit and written authorization.")
         
         ColorPrinter.info(f"Starting HTTP flood on {target_url}")
         ColorPrinter.info(f"Threads: {threads}, Duration: {duration}s")
@@ -85,8 +84,15 @@ class WebCrawler:
         Returns:
             List of discovered URLs
         """
+        from .utils import NetworkUtils
+        base_url = NetworkUtils.validate_url(base_url)
+        max_depth = max(0, min(int(max_depth), 10))
+        max_pages = max(1, min(int(max_pages), 1000))
         self.visited_urls.clear()
         self.found_urls.clear()
+
+        base = urllib.parse.urlparse(base_url)
+        base_origin = (base.scheme, base.netloc)
         
         ColorPrinter.info(f"Crawling {base_url} (Depth: {max_depth}, Max pages: {max_pages})")
         
@@ -110,7 +116,8 @@ class WebCrawler:
                         full_url = urllib.parse.urljoin(url, href)
                         
                         # Filter out external links and fragments
-                        if (full_url.startswith(base_url) and 
+                        parsed = urllib.parse.urlparse(full_url)
+                        if ((parsed.scheme, parsed.netloc) == base_origin and
                             '#' not in full_url and
                             full_url not in self.found_urls):
                             
@@ -144,13 +151,9 @@ class SQLInjectionTester:
             List of vulnerable parameters
         """
         vulnerable_params = []
-        sql_payloads = [
-            "' OR '1'='1",
-            "' OR 1=1--",
-            "' UNION SELECT NULL--",
-            "'; DROP TABLE users--",
-            "' AND 1=2 UNION SELECT * FROM users--"
-        ]
+        # Error-based, non-destructive probes only. This tool reports evidence;
+        # it does not attempt authentication bypasses or data extraction.
+        sql_payloads = ["'", '"', "')", '" )']
         
         ColorPrinter.info(f"Testing {url} for SQL injection")
         
@@ -174,7 +177,7 @@ class SQLInjectionTester:
                         ]
                         
                         content = response.text.lower()
-                        if any(indicator in content for indicator in error_indicators):
+                        if any(indicator.lower() in content for indicator in error_indicators):
                             vulnerable_params.append({
                                 'parameter': param_name,
                                 'payload': payload,
@@ -206,13 +209,7 @@ class XSSTester:
             List of vulnerable parameters
         """
         vulnerable_params = []
-        xss_payloads = [
-            '<script>alert("XSS")</script>',
-            '<img src=x onerror=alert("XSS")>',
-            '<svg onload=alert("XSS")>',
-            'javascript:alert("XSS")',
-            '"><script>alert("XSS")</script>'
-        ]
+        xss_payloads = ['kaput-xss-probe-7f3a', '"kaput-xss-probe-7f3a']
         
         ColorPrinter.info(f"Testing {url} for XSS")
         
@@ -257,13 +254,7 @@ class LFIRFIScanner:
             List of vulnerable parameters
         """
         vulnerable_params = []
-        lfi_payloads = [
-            '../../../etc/passwd',
-            '..\\..\\..\\..\\windows\\system32\\drivers\\etc\\hosts',
-            '../../../../../../../../etc/passwd',
-            '/etc/passwd%00',
-            'C:\\boot.ini'
-        ]
+        lfi_payloads = ['../../../../etc/passwd', '..\\..\\..\\windows\\system32\\drivers\\etc\\hosts']
         
         ColorPrinter.info(f"Testing {url} for LFI")
         

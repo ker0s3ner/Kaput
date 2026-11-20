@@ -4,6 +4,8 @@ import requests
 import json
 import time
 import socket
+import os
+import subprocess
 from datetime import datetime
 from .utils import ColorPrinter
 
@@ -33,7 +35,7 @@ class CVEScanner:
         # If service info provided, scan specific services
         if service_info:
             for port, service in service_info.items():
-                vulns = self._scan_service(service, port)
+                vulns = self._scan_service(service, port, str(service))
                 vulnerabilities.extend(vulns)
         else:
             # Generic scan - try common services
@@ -64,14 +66,14 @@ class CVEScanner:
                     sock.close()
                     
                     if result == 0:
-                        vulns = self._scan_service(service, port)
+                        vulns = self._scan_service(service, port, "")
                         vulnerabilities.extend(vulns)
                 except:
                     pass
         
         return vulnerabilities
     
-    def _scan_service(self, service, port):
+    def _scan_service(self, service, port, evidence=""):
         """Scan specific service for vulnerabilities
         
         Args:
@@ -82,12 +84,20 @@ class CVEScanner:
             List of vulnerabilities for this service
         """
         vulnerabilities = []
-        service = service.upper()
+        service = str(service).upper()
+        service_key = next((key for key in ('HTTP', 'SSH', 'FTP', 'MYSQL', 'POSTGRESQL') if key in service), service)
+
+        # A service name alone cannot prove a vulnerable version. Do not emit
+        # fabricated CVE findings without a banner/version to correlate.
+        version_evidence = str(evidence or "")
+        if not any(char.isdigit() for char in version_evidence):
+            return vulnerabilities
         
         # Known vulnerable software versions
         vulnerable_software = {
             'HTTP': [
                 {'software': 'Apache 2.4.1', 'cve': 'CVE-2013-6438', 'severity': 'Medium'},
+                {'software': 'Apache 2.4.49', 'cve': 'CVE-2021-41773', 'severity': 'Critical'},
                 {'software': 'Nginx 1.0.6', 'cve': 'CVE-2009-3898', 'severity': 'High'},
                 {'software': 'IIS 6.0', 'cve': 'CVE-2017-7269', 'severity': 'Critical'}
             ],
@@ -106,17 +116,17 @@ class CVEScanner:
             ]
         }
         
-        if service in vulnerable_software:
-            for vuln in vulnerable_software[service]:
-                # Simulate version detection and matching
-                # In real implementation, this would detect actual versions
-                vulnerabilities.append({
-                    'service': service,
-                    'port': port,
-                    'cve': vuln['cve'],
-                    'severity': vuln['severity'],
-                    'description': f"{vuln['software']} vulnerability"
-                })
+        if service_key in vulnerable_software:
+            for vuln in vulnerable_software[service_key]:
+                software_version = vuln['software'].split()[-1]
+                if software_version.lower() in version_evidence.lower():
+                    vulnerabilities.append({
+                        'service': service_key,
+                        'port': port,
+                        'cve': vuln['cve'],
+                        'severity': vuln['severity'],
+                        'description': f"Matched public banner evidence: {vuln['software']} vulnerability"
+                    })
         
         return vulnerabilities
     
@@ -158,13 +168,10 @@ class CVEScanner:
                         'severity': severity
                     })
             else:
-                ColorPrinter.warning("NVD API unavailable, using sample data")
-                # Return sample data if API fails
-                cves = self._get_sample_cves(keyword)
+                ColorPrinter.warning("NVD API unavailable; no unverified fallback results returned")
                 
         except Exception as e:
-            ColorPrinter.warning(f"CVE search failed: {str(e)}, using sample data")
-            cves = self._get_sample_cves(keyword)
+            ColorPrinter.warning(f"CVE search failed: {str(e)}")
         
         return cves
     
@@ -220,27 +227,28 @@ class ConfigurationAuditor:
             'failures': []
         }
         
-        ColorPrinter.info(f"Auditing security configuration of {target}")
-        
-        # Simulate various security checks
-        checks = [
-            ('SSH root login disabled', True, 'pass'),
-            ('Firewall enabled', True, 'pass'),
-            ('Default passwords changed', False, 'fail'),
-            ('SSL/TLS protocols configured', True, 'warn'),
-            ('Automatic updates enabled', False, 'fail'),
-            ('Antivirus software installed', True, 'pass'),
-            ('Unnecessary services disabled', False, 'warn'),
-            ('Strong password policy enforced', False, 'fail')
-        ]
-        
-        for check_name, status, severity in checks:
-            if severity == 'pass' and status:
-                findings['passed'].append(check_name)
-            elif severity == 'fail' and not status:
-                findings['failures'].append(check_name)
-            elif severity == 'warn' and not status:
-                findings['warnings'].append(check_name)
+        if str(target).lower() not in {'localhost', '127.0.0.1', '::1'}:
+            findings['warnings'].append('Remote configuration audit is not implemented; no remote claims were made.')
+            return findings
+
+        ColorPrinter.info('Auditing local security configuration')
+        if os.name == 'posix':
+            sshd = '/etc/ssh/sshd_config'
+            if os.path.exists(sshd):
+                text = open(sshd, encoding='utf-8', errors='ignore').read()
+                if any(line.strip().lower() == 'permitrootlogin no' for line in text.splitlines()):
+                    findings['passed'].append('SSH root login disabled')
+                else:
+                    findings['warnings'].append('SSH root login setting was not confirmed as disabled')
+            else:
+                findings['warnings'].append('OpenSSH server configuration not present')
+            try:
+                result = subprocess.run(['sh', '-c', 'command -v pfctl || command -v ufw || command -v firewall-cmd'], capture_output=True, text=True, timeout=3)
+                (findings['passed'] if result.stdout.strip() else findings['warnings']).append('A firewall management tool is available' if result.stdout.strip() else 'No supported firewall management tool detected')
+            except Exception as exc:
+                findings['warnings'].append(f'Firewall check failed: {exc}')
+        else:
+            findings['warnings'].append('Local checks are currently implemented for POSIX hosts only.')
         
         return findings
 
@@ -262,42 +270,13 @@ class ComplianceChecker:
             Dictionary of compliance report
         """
         ColorPrinter.info(f"Checking {standard} compliance for {target}")
-        
-        # Sample compliance data
-        compliance_data = {
-            'PCI-DSS': {
-                'encryption_at_rest': 85,
-                'access_controls': 70,
-                'audit_logging': 45,
-                'vulnerability_management': 75,
-                'network_security': 80
-            },
-            'HIPAA': {
-                'data_encryption': 75,
-                'access_auditing': 60,
-                'incident_response': 65,
-                'risk_assessment': 55,
-                'training_awareness': 70
-            },
-            'ISO27001': {
-                'information_security_policy': 80,
-                'asset_management': 70,
-                'human_resource_security': 65,
-                'physical_security': 75,
-                'communications_security': 85
-            }
-        }
-        
-        results = compliance_data.get(standard.upper(), compliance_data['PCI-DSS'])
-        
-        # Calculate overall score
-        total_score = sum(results.values()) / len(results)
-        
         return {
-            'standard': standard,
-            'scores': results,
-            'overall_score': round(total_score, 1),
-            'compliant': total_score >= 70
+            'standard': standard.upper(),
+            'status': 'not_assessed',
+            'scores': {},
+            'overall_score': None,
+            'compliant': None,
+            'limitations': ['Compliance requires documented controls, evidence, and scope-specific review; this toolkit does not fabricate a score.']
         }
 
 

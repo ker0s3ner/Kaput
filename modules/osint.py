@@ -5,6 +5,7 @@ import re
 import json
 import time
 import socket
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote_plus, urlparse
 from bs4 import BeautifulSoup
@@ -94,6 +95,71 @@ _SESSION_HEADERS = {
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
 }
 
+MAX_PLATFORMS = 40
+MAX_CASCADE = 1
+MAX_FOUND = 100
+MAX_POSTS = 25
+
+
+def _confidence_score(label: str) -> float:
+    """Map internal match labels to an explainable 0..1 confidence score."""
+    return {
+        "web-confirmed": 0.95,
+        "bio-link": 0.90,
+        "email-match": 0.88,
+        "phone-match": 0.82,
+        "pattern": 0.35,
+    }.get(label, 0.50)
+
+
+def _extract_public_posts(html: str, source_url: str) -> list:
+    """Extract only publicly exposed post/article metadata from page markup."""
+    posts = []
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                data = json.loads(script.string or script.get_text())
+            except (TypeError, ValueError):
+                continue
+            items = data if isinstance(data, list) else [data]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                kind = item.get("@type", "")
+                if isinstance(kind, list):
+                    kind = " ".join(kind)
+                if not any(k in str(kind).lower() for k in ("article", "socialmedia", "video", "image", "creativework")):
+                    continue
+                url = item.get("url") or item.get("mainEntityOfPage") or source_url
+                if isinstance(url, dict):
+                    url = url.get("@id", "")
+                author = item.get("author", {})
+                if isinstance(author, dict):
+                    author = author.get("name", "")
+                posts.append({
+                    "url": str(url),
+                    "title": str(item.get("headline") or item.get("name") or "")[:200],
+                    "published_at": str(item.get("datePublished") or item.get("uploadDate") or ""),
+                    "author": str(author)[:120],
+                    "type": str(kind),
+                })
+        # OpenGraph gives useful public media evidence even when JSON-LD is absent.
+        og_type = soup.select_one('meta[property="og:type"]')
+        og_url = soup.select_one('meta[property="og:url"]')
+        if og_type and og_type.get("content", "").lower() in {"article", "video", "image"}:
+            posts.append({
+                "url": (og_url.get("content") if og_url else source_url),
+                "title": (soup.select_one('meta[property="og:title"]') or {}).get("content", "")[:200],
+                "published_at": (soup.select_one('meta[property="article:published_time"]') or {}).get("content", ""),
+                "author": "",
+                "type": og_type.get("content", ""),
+            })
+    except Exception:
+        pass
+    seen = set()
+    return [p for p in posts if p["url"] and not (p["url"].lower() in seen or seen.add(p["url"].lower()))][:20]
+
 
 def _check_platform(platform, url_template, check_rule, username, timeout=8,
                     display_url=None):
@@ -127,6 +193,10 @@ def _check_platform(platform, url_template, check_rule, username, timeout=8,
             found = r.status_code == 200
 
         detail = _extract_profile_detail(platform, r.text, username) if found else None
+        if found and detail is not None:
+            posts = _extract_public_posts(r.text, show_url)
+            if posts:
+                detail["public_posts"] = posts
         return (platform, show_url, found, detail)
     except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
         return (platform, show_url, None, None)
@@ -550,7 +620,8 @@ class SmartPersonLookup:
                        "twitter", "instagram", "tiktok", "youtube", "reddit"}
 
     def lookup(self, query: str, query_type: str = "auto", on_result=None,
-               cascade: bool = True, max_cascade: int = 2):
+               cascade: bool = True, max_cascade: int = 1, platforms=None,
+               since=None, until=None, max_posts: int = MAX_POSTS):
         """
         Run a full OSINT sweep with optional chain discovery and contact extraction.
 
@@ -562,14 +633,29 @@ class SmartPersonLookup:
         Returns dict: query, query_type, candidates, found[], not_found[], errors[],
                       total, contacts{emails,phones}, cascade_usernames[]
         """
+        query = (query or "").strip()
+        if not query:
+            raise ValueError("A lookup value is required")
         if query_type == "auto":
             query_type = self._detect_type(query)
+
+        selected_platforms = self._select_platforms(platforms)
+        max_cascade = max(0, min(int(max_cascade), MAX_CASCADE))
+        max_posts = max(0, min(int(max_posts), MAX_POSTS))
+        since_dt = self._parse_date_bound(since)
+        until_dt = self._parse_date_bound(until, end_of_day=True)
+        if since and not since_dt:
+            raise ValueError("since must be an ISO date such as 2025-01-31")
+        if until and not until_dt:
+            raise ValueError("until must be an ISO date such as 2025-12-31")
+        if since_dt and until_dt and since_dt > until_dt:
+            raise ValueError("since must not be later than until")
 
         candidates = self._build_candidates(query, query_type, on_result)
 
         # Phase 1: initial sweep
-        sweep = self._run_sweep(candidates, on_result)
-        all_found = sweep["found"]
+        sweep = self._run_sweep(candidates, on_result, selected_platforms)
+        all_found = sweep["found"][:MAX_FOUND]
         all_checked = {u.lower() for u, _ in candidates}
         cascade_usernames = []
 
@@ -586,22 +672,22 @@ class SmartPersonLookup:
                 cascade_usernames.extend(new_usernames)
                 all_checked.update(u.lower() for u in new_usernames)
 
-                extra = self._run_sweep([(u, "bio-link") for u in new_usernames], on_result)
+                extra = self._run_sweep([(u, "bio-link") for u in new_usernames], on_result, selected_platforms)
                 found_platforms = {e["platform"] for e in all_found}
                 for entry in extra["found"]:
                     if entry["platform"] not in found_platforms:
                         all_found.append(entry)
                         found_platforms.add(entry["platform"])
 
-        # Specialized intelligence for email / phone / domain
+        # Specialized public enrichment. Breach and paste-content collection
+        # is intentionally excluded from this bounded report.
         intel_data = {}
         if query_type == "email":
             if on_result:
                 on_result("__status__", "", None, None, "",
-                          "Running breach & reputation checks…")
+                          "Running public profile enrichment…")
             try:
-                from .intel import breach_check, gravatar_lookup
-                intel_data["breach"]   = breach_check(query)
+                from .intel import gravatar_lookup
                 intel_data["gravatar"] = gravatar_lookup(query)
             except Exception:
                 pass
@@ -616,8 +702,7 @@ class SmartPersonLookup:
             except Exception:
                 pass
 
-        # Do not search paste sites or collect leaked credentials. Public
-        # profile and breach metadata are the only supported enrichment.
+        # Do not search paste sites or collect leaked credentials.
         if query_type in ("username", "name", "email"):
             if on_result:
                 on_result("__status__", "", None, None, "",
@@ -626,30 +711,58 @@ class SmartPersonLookup:
         # Extract contacts from all gathered profile data
         contacts = self._extract_contacts(all_found)
 
-        from .platforms import get_platforms, get_platform_count
-        all_platform_names = set(get_platforms().keys())
         found_platforms    = {e["platform"] for e in all_found}
         return {
             "query":             query,
             "query_type":        query_type,
             "candidates":        candidates,
             "found":             sorted(all_found, key=lambda x: x["platform"]),
-            "not_found":         [{"platform": p} for p in sorted(all_platform_names)
+            "not_found":         [{"platform": p} for p in sorted(selected_platforms)
                                   if p not in found_platforms],
             "unavailable": sweep.get("unavailable", []),
             "errors":            [],
-            "total":             get_platform_count(),
+            "total":             len(selected_platforms),
+            "scope":             {
+                "platforms": sorted(selected_platforms),
+                "max_cascade": max_cascade,
+                "since": since,
+                "until": until,
+                "max_posts": max_posts,
+            },
             "contacts":          contacts,
             "cascade_usernames": cascade_usernames,
             "intel":             intel_data,
+            "aliases":           self._collect_aliases(all_found, query),
+            "alias_usernames":   self._collect_alias_usernames(all_found, query),
+            "public_names":      self._collect_public_names(all_found, query),
+            "mentions":          self._collect_mentions(all_found),
+            "public_posts":      self._collect_posts(all_found, since=since, until=until, max_posts=max_posts),
+            "generated_at":      datetime.now(timezone.utc).isoformat(),
         }
 
     # ── internal sweep helper ───────────────────────────────────────────────
 
-    def _run_sweep(self, candidates, on_result):
-        """Sweep all platforms for the given (username, confidence) candidates."""
+    @staticmethod
+    def _select_platforms(platforms=None):
+        """Return a bounded, deterministic set of public platform probes."""
         from .platforms import get_platforms
-        all_platforms = get_platforms()   # merged Sherlock + our deep-scrapers
+        available = get_platforms(include_sherlock=False)
+        if platforms:
+            requested = {str(p).strip().casefold() for p in platforms if str(p).strip()}
+            selected = {name: rule for name, rule in available.items()
+                        if name.casefold() in requested}
+            unknown = requested - {name.casefold() for name in selected}
+            if unknown:
+                raise ValueError(f"Unsupported platform(s): {', '.join(sorted(unknown))}")
+        else:
+            selected = dict(sorted(available.items(), key=lambda item: item[0].casefold())[:MAX_PLATFORMS])
+        if not selected:
+            raise ValueError("At least one supported platform is required")
+        return selected
+
+    def _run_sweep(self, candidates, on_result, selected_platforms=None):
+        """Sweep all platforms for the given (username, confidence) candidates."""
+        all_platforms = selected_platforms or self._select_platforms()
         seen_results  = {}
         unavailable = {}
 
@@ -673,6 +786,13 @@ class SmartPersonLookup:
                                 "detail": detail,
                                 "username": username,
                                 "confidence": confidence,
+                                "confidence_score": _confidence_score(confidence),
+                                "observed_at": datetime.now(timezone.utc).isoformat(),
+                                "evidence": [{
+                                    "url": url,
+                                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                                    "source_type": "public_profile",
+                                }],
                             }
                         if on_result:
                             on_result(platform, url, found, detail, username, confidence)
@@ -684,7 +804,7 @@ class SmartPersonLookup:
                         if on_result:
                             on_result(platform, url, found, detail, username, confidence)
 
-        found = sorted(seen_results.values(), key=lambda x: x["platform"])
+        found = sorted(seen_results.values(), key=lambda x: x["platform"])[:MAX_FOUND]
         found_platforms = {e["platform"] for e in found}
         return {
             "found":     found,
@@ -751,6 +871,100 @@ class SmartPersonLookup:
                 phones.add(p)
 
         return {"emails": list(emails), "phones": list(phones)}
+
+    @staticmethod
+    def _collect_aliases(found_profiles: list, query: str) -> list:
+        """Collect distinct public handles/display names, excluding the input."""
+        values = set()
+        for entry in found_profiles:
+            username = entry.get("username", "").strip()
+            detail = entry.get("detail") or {}
+            for value in (username, detail.get("display_name"), detail.get("full_name"), detail.get("nickname"), detail.get("real_name")):
+                if value and str(value).strip().lower() != query.strip().lower():
+                    values.add(str(value).strip())
+        return sorted(values, key=str.casefold)
+
+    @staticmethod
+    def _collect_alias_usernames(found_profiles: list, query: str) -> list:
+        """Collect only usernames observed on public profile URLs."""
+        values = set()
+        query_key = query.lstrip("@").strip().casefold()
+        for entry in found_profiles:
+            username = str(entry.get("username", "")).strip().lstrip("@")
+            if username and username.casefold() != query_key:
+                values.add(username)
+        return sorted(values, key=str.casefold)
+
+    @staticmethod
+    def _collect_public_names(found_profiles: list, query: str) -> list:
+        """Return public name fields with platform and source evidence."""
+        name_fields = ("full_name", "real_name", "display_name", "name", "nickname", "channel_name")
+        query_key = query.strip().casefold()
+        by_name = {}
+        for entry in found_profiles:
+            detail = entry.get("detail") or {}
+            for field in name_fields:
+                value = str(detail.get(field, "")).strip()
+                if not value or value.casefold() == query_key or len(value) < 2:
+                    continue
+                key = value.casefold()
+                record = by_name.setdefault(key, {
+                    "name": value,
+                    "sources": [],
+                })
+                source = {
+                    "platform": entry.get("platform", ""),
+                    "field": field,
+                    "url": entry.get("url", ""),
+                    "confidence": entry.get("confidence", ""),
+                    "confidence_score": entry.get("confidence_score", 0.0),
+                }
+                if source not in record["sources"]:
+                    record["sources"].append(source)
+        return sorted(by_name.values(), key=lambda item: item["name"].casefold())
+
+    @staticmethod
+    def _collect_mentions(found_profiles: list) -> list:
+        mentions = set()
+        for entry in found_profiles:
+            detail = entry.get("detail") or {}
+            text = " ".join(str(v) for k, v in detail.items() if k != "public_posts" and v)
+            mentions.update("@" + m for m in re.findall(r"(?<![\w@])@([A-Za-z0-9_.-]{2,40})", text))
+        return sorted(mentions, key=str.casefold)
+
+    @staticmethod
+    def _collect_posts(found_profiles: list, since=None, until=None, max_posts=MAX_POSTS) -> list:
+        posts = []
+        seen = set()
+        since_dt = SmartPersonLookup._parse_date_bound(since)
+        until_dt = SmartPersonLookup._parse_date_bound(until, end_of_day=True)
+        for entry in found_profiles:
+            for post in (entry.get("detail") or {}).get("public_posts", []):
+                key = post.get("url", "").lower()
+                if key and key not in seen:
+                    published = SmartPersonLookup._parse_date_bound(post.get("published_at"))
+                    if since_dt and published and published < since_dt:
+                        continue
+                    if until_dt and published and published > until_dt:
+                        continue
+                    seen.add(key)
+                    posts.append({**post, "platform": entry.get("platform"), "evidence_url": entry.get("url")})
+        return posts[:max_posts]
+
+    @staticmethod
+    def _parse_date_bound(value, end_of_day=False):
+        if not value:
+            return None
+        try:
+            raw = str(value).strip().replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(raw)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if end_of_day and len(str(value).strip()) == 10:
+                parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+            return parsed
+        except (TypeError, ValueError):
+            return None
 
     # ── candidate generation ────────────────────────────────────────────────
 
@@ -1097,3 +1311,712 @@ def extract_metadata(url_or_file):
     if url_or_file.startswith(('http://', 'https://')):
         return extractor.extract_from_url(url_or_file)
     return extractor.extract_from_file(url_or_file)
+
+
+# ============================================================================
+# Consolidated OSINT helpers (kept here so OSINT behavior is editable in one file)
+# ============================================================================
+
+import os
+import hashlib
+from pathlib import Path
+
+# ── Breach check ────────────────────────────────────────────────────────────
+
+def breach_check(email: str, timeout: int = 8) -> dict:
+    """
+    Check an email against free breach APIs.
+    Returns {
+        "breaches":  [str, ...],   # breach names
+        "pastes":    int,          # number of paste leaks (if known)
+        "emailrep":  dict,         # raw EmailRep summary
+        "sources":   [str, ...],   # which APIs responded
+    }
+    """
+    result = {"breaches": [], "pastes": 0, "emailrep": {}, "sources": []}
+
+    # 1 ── XposedOrNot (no key required, GDPR-compliant)
+    try:
+        r = requests.get(
+            f"https://api.xposedornot.com/v1/check-email/{quote_plus(email)}",
+            headers=_HDR, timeout=timeout
+        )
+        if r.status_code == 200:
+            d = r.json()
+            # response is {"Error": "Not found"} or {"exposures": {"breaches": [...]}}
+            exposures = d.get("exposures") or d.get("breaches") or {}
+            if isinstance(exposures, dict):
+                for breach in exposures.get("breaches", []):
+                    if isinstance(breach, dict):
+                        result["breaches"].append(breach.get("name", str(breach)))
+                    else:
+                        result["breaches"].append(str(breach))
+            elif isinstance(exposures, list):
+                result["breaches"].extend(str(b) for b in exposures)
+            result["sources"].append("XposedOrNot")
+        elif r.status_code == 404:
+            result["sources"].append("XposedOrNot")  # clean
+    except Exception:
+        pass
+
+    # 2 ── EmailRep.io (free tier, no key, 100 req/day)
+    try:
+        r = requests.get(
+            f"https://emailrep.io/{quote_plus(email)}",
+            headers={**_HDR, "Accept": "application/json"},
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            d = r.json()
+            result["emailrep"] = {
+                "reputation":      d.get("reputation", ""),
+                "suspicious":      d.get("suspicious", False),
+                "references":      d.get("references", 0),
+                "seen_in_breach":  d.get("details", {}).get("data_breach", False),
+                "malicious_activity": d.get("details", {}).get("malicious_activity", False),
+                "profiles":        d.get("details", {}).get("profiles", []),
+                "first_seen":      d.get("details", {}).get("first_seen", ""),
+                "last_seen":       d.get("details", {}).get("last_seen", ""),
+            }
+            # EmailRep sometimes lists breach names
+            for b in d.get("details", {}).get("breach_details", {}).get("breaches", []):
+                if b and b not in result["breaches"]:
+                    result["breaches"].append(b)
+            result["sources"].append("EmailRep")
+    except Exception:
+        pass
+
+    return result
+
+
+# ── Gravatar ─────────────────────────────────────────────────────────────────
+
+def gravatar_lookup(email: str, timeout: int = 6) -> dict:
+    """
+    Hash email → query Gravatar. Returns {"username", "display_name", "about",
+    "avatar_url", "verified_accounts": [...]}.
+    """
+    result = {}
+    h = hashlib.md5(email.strip().lower().encode()).hexdigest()
+    try:
+        r = requests.get(
+            f"https://www.gravatar.com/{h}.json",
+            headers=_HDR, timeout=timeout
+        )
+        if r.status_code == 200:
+            entry = r.json().get("entry", [{}])[0]
+            result["username"]      = entry.get("preferredUsername", "")
+            result["display_name"]  = entry.get("displayName", "")
+            result["about"]         = (entry.get("aboutMe") or "")[:200]
+            result["avatar_url"]    = f"https://www.gravatar.com/avatar/{h}"
+            urls = []
+            for u in entry.get("urls", []):
+                if isinstance(u, dict) and u.get("value"):
+                    urls.append(u["value"])
+            accounts = []
+            for acc in entry.get("accounts", []):
+                if isinstance(acc, dict):
+                    accounts.append(
+                        f"{acc.get('shortname','')}: {acc.get('username','')}"
+                    )
+            if urls:      result["links"]             = " | ".join(urls[:6])
+            if accounts:  result["verified_accounts"] = " | ".join(accounts[:6])
+    except Exception:
+        pass
+    return {k: v for k, v in result.items() if v}
+
+
+# ── Certificate transparency ─────────────────────────────────────────────────
+
+def crt_sh_lookup(domain: str, timeout: int = 12) -> list:
+    """
+    Query crt.sh for all subdomains seen in public TLS certificates.
+    Returns sorted list of unique subdomain strings.
+    """
+    subdomains = set()
+    try:
+        r = requests.get(
+            f"https://crt.sh/?q=%.{domain}&output=json",
+            headers=_HDR, timeout=timeout
+        )
+        if r.status_code == 200:
+            for entry in r.json():
+                name = entry.get("name_value", "")
+                for sub in name.split("\n"):
+                    sub = sub.strip().lower()
+                    if sub.endswith(f".{domain}") or sub == domain:
+                        sub = re.sub(r"^\*\.", "", sub)
+                        if sub:
+                            subdomains.add(sub)
+    except Exception:
+        pass
+    return sorted(subdomains)
+
+
+# ── Paste search ──────────────────────────────────────────────────────────────
+
+_PASTE_SITES = [
+    "pastebin.com", "paste.ee", "ghostbin.com", "privatebin.net",
+    "hastebin.com", "gist.github.com", "pastes.io", "justpaste.it",
+    "paste.mozilla.org", "ideone.com",
+]
+
+def paste_search(query: str, timeout: int = 10) -> list:
+    """
+    Search DuckDuckGo for the query across paste sites.
+    Returns list of {"url", "title", "snippet"} dicts.
+    """
+    results = []
+    sites   = " OR ".join(f"site:{s}" for s in _PASTE_SITES)
+    q       = quote_plus(f'"{query}" ({sites})')
+    try:
+        from bs4 import BeautifulSoup
+        r = requests.get(_DDG.format(q), headers=_HDR, timeout=timeout)
+        soup = BeautifulSoup(r.text, "html.parser")
+        for res in soup.select(".result")[:12]:
+            title_el   = res.select_one(".result__title")
+            snippet_el = res.select_one(".result__snippet")
+            url_el     = res.select_one(".result__url")
+            title   = title_el.get_text(strip=True)   if title_el   else ""
+            snippet = snippet_el.get_text(strip=True) if snippet_el else ""
+            url     = url_el.get_text(strip=True)     if url_el     else ""
+            if url and any(s in url for s in _PASTE_SITES):
+                results.append({"url": url, "title": title, "snippet": snippet[:120]})
+    except Exception:
+        pass
+    return results
+
+
+# ── Phone enrichment ──────────────────────────────────────────────────────────
+
+# ITU calling code → (country_name, region)
+_PHONE_PREFIXES = {
+    "1":   ("United States / Canada", "NANP"),
+    "7":   ("Russia / Kazakhstan", "RU/KZ"),
+    "20":  ("Egypt",        "AF"),
+    "27":  ("South Africa", "AF"),
+    "30":  ("Greece",       "EU"),
+    "31":  ("Netherlands",  "EU"),
+    "32":  ("Belgium",      "EU"),
+    "33":  ("France",       "EU"),
+    "34":  ("Spain",        "EU"),
+    "36":  ("Hungary",      "EU"),
+    "39":  ("Italy",        "EU"),
+    "40":  ("Romania",      "EU"),
+    "41":  ("Switzerland",  "EU"),
+    "43":  ("Austria",      "EU"),
+    "44":  ("United Kingdom", "EU"),
+    "45":  ("Denmark",      "EU"),
+    "46":  ("Sweden",       "EU"),
+    "47":  ("Norway",       "EU"),
+    "48":  ("Poland",       "EU"),
+    "49":  ("Germany",      "EU"),
+    "51":  ("Peru",         "SA"),
+    "52":  ("Mexico",       "NA"),
+    "53":  ("Cuba",         "NA"),
+    "54":  ("Argentina",    "SA"),
+    "55":  ("Brazil",       "SA"),
+    "56":  ("Chile",        "SA"),
+    "57":  ("Colombia",     "SA"),
+    "58":  ("Venezuela",    "SA"),
+    "60":  ("Malaysia",     "AS"),
+    "61":  ("Australia",    "OC"),
+    "62":  ("Indonesia",    "AS"),
+    "63":  ("Philippines",  "AS"),
+    "64":  ("New Zealand",  "OC"),
+    "65":  ("Singapore",    "AS"),
+    "66":  ("Thailand",     "AS"),
+    "81":  ("Japan",        "AS"),
+    "82":  ("South Korea",  "AS"),
+    "84":  ("Vietnam",      "AS"),
+    "86":  ("China",        "AS"),
+    "90":  ("Turkey",       "EU/AS"),
+    "91":  ("India",        "AS"),
+    "92":  ("Pakistan",     "AS"),
+    "93":  ("Afghanistan",  "AS"),
+    "94":  ("Sri Lanka",    "AS"),
+    "95":  ("Myanmar",      "AS"),
+    "98":  ("Iran",         "AS"),
+    "212": ("Morocco",      "AF"),
+    "213": ("Algeria",      "AF"),
+    "216": ("Tunisia",      "AF"),
+    "218": ("Libya",        "AF"),
+    "220": ("Gambia",       "AF"),
+    "221": ("Senegal",      "AF"),
+    "234": ("Nigeria",      "AF"),
+    "254": ("Kenya",        "AF"),
+    "255": ("Tanzania",     "AF"),
+    "256": ("Uganda",       "AF"),
+    "260": ("Zambia",       "AF"),
+    "263": ("Zimbabwe",     "AF"),
+    "351": ("Portugal",     "EU"),
+    "352": ("Luxembourg",   "EU"),
+    "353": ("Ireland",      "EU"),
+    "354": ("Iceland",      "EU"),
+    "355": ("Albania",      "EU"),
+    "356": ("Malta",        "EU"),
+    "357": ("Cyprus",       "EU"),
+    "358": ("Finland",      "EU"),
+    "359": ("Bulgaria",     "EU"),
+    "370": ("Lithuania",    "EU"),
+    "371": ("Latvia",       "EU"),
+    "372": ("Estonia",      "EU"),
+    "373": ("Moldova",      "EU"),
+    "374": ("Armenia",      "AS"),
+    "375": ("Belarus",      "EU"),
+    "376": ("Andorra",      "EU"),
+    "377": ("Monaco",       "EU"),
+    "380": ("Ukraine",      "EU"),
+    "381": ("Serbia",       "EU"),
+    "382": ("Montenegro",   "EU"),
+    "385": ("Croatia",      "EU"),
+    "386": ("Slovenia",     "EU"),
+    "387": ("Bosnia-Herzegovina", "EU"),
+    "389": ("North Macedonia", "EU"),
+    "420": ("Czech Republic", "EU"),
+    "421": ("Slovakia",     "EU"),
+    "370": ("Lithuania",    "EU"),
+    "370": ("Lithuania",    "EU"),
+    "502": ("Guatemala",    "NA"),
+    "503": ("El Salvador",  "NA"),
+    "504": ("Honduras",     "NA"),
+    "505": ("Nicaragua",    "NA"),
+    "506": ("Costa Rica",   "NA"),
+    "507": ("Panama",       "NA"),
+    "509": ("Haiti",        "NA"),
+    "590": ("Guadeloupe",   "NA"),
+    "591": ("Bolivia",      "SA"),
+    "593": ("Ecuador",      "SA"),
+    "595": ("Paraguay",     "SA"),
+    "597": ("Suriname",     "SA"),
+    "598": ("Uruguay",      "SA"),
+    "670": ("East Timor",   "AS"),
+    "673": ("Brunei",       "AS"),
+    "674": ("Nauru",        "OC"),
+    "675": ("Papua New Guinea", "OC"),
+    "676": ("Tonga",        "OC"),
+    "677": ("Solomon Islands", "OC"),
+    "678": ("Vanuatu",      "OC"),
+    "679": ("Fiji",         "OC"),
+    "680": ("Palau",        "OC"),
+    "850": ("North Korea",  "AS"),
+    "852": ("Hong Kong",    "AS"),
+    "853": ("Macau",        "AS"),
+    "855": ("Cambodia",     "AS"),
+    "856": ("Laos",         "AS"),
+    "880": ("Bangladesh",   "AS"),
+    "886": ("Taiwan",       "AS"),
+    "960": ("Maldives",     "AS"),
+    "961": ("Lebanon",      "AS"),
+    "962": ("Jordan",       "AS"),
+    "963": ("Syria",        "AS"),
+    "964": ("Iraq",         "AS"),
+    "965": ("Kuwait",       "AS"),
+    "966": ("Saudi Arabia", "AS"),
+    "967": ("Yemen",        "AS"),
+    "968": ("Oman",         "AS"),
+    "970": ("Palestine",    "AS"),
+    "971": ("UAE",          "AS"),
+    "972": ("Israel",       "AS"),
+    "973": ("Bahrain",      "AS"),
+    "974": ("Qatar",        "AS"),
+    "975": ("Bhutan",       "AS"),
+    "976": ("Mongolia",     "AS"),
+    "977": ("Nepal",        "AS"),
+    "992": ("Tajikistan",   "AS"),
+    "993": ("Turkmenistan", "AS"),
+    "994": ("Azerbaijan",   "AS"),
+    "995": ("Georgia",      "AS"),
+    "996": ("Kyrgyzstan",   "AS"),
+    "998": ("Uzbekistan",   "AS"),
+}
+
+
+def phone_enrich(phone: str, timeout: int = 8) -> dict:
+    """
+    Enrich a phone number:
+    - Strip to digits, match ITU prefix → country
+    - DDG search for number on social/paste/public sites
+    Returns {"country", "region", "formatted", "ddg_hits": [...]}
+    """
+    digits = re.sub(r"\D", "", phone)
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if digits.startswith("0") and not digits.startswith("00"):
+        digits = digits[1:]  # local format — can't resolve without country context
+
+    country = region = ""
+    for length in (3, 2, 1):
+        prefix = digits[:length]
+        if prefix in _PHONE_PREFIXES:
+            country, region = _PHONE_PREFIXES[prefix]
+            break
+
+    fmt = f"+{digits}" if digits else phone
+
+    # DDG search for the number
+    hits = []
+    try:
+        from bs4 import BeautifulSoup
+        q = quote_plus(f'"{fmt}" OR "{phone}"')
+        r = requests.get(_DDG.format(q), headers=_HDR, timeout=timeout)
+        soup = BeautifulSoup(r.text, "html.parser")
+        for el in soup.select(".result__title a")[:6]:
+            text = el.get_text(strip=True)
+            href = el.get("href", "")
+            if text:
+                hits.append({"title": text, "url": href})
+    except Exception:
+        pass
+
+    return {k: v for k, v in {
+        "country":   country,
+        "region":    region,
+        "formatted": fmt,
+        "ddg_hits":  hits,
+    }.items() if v}
+
+
+
+# Platform registry and Sherlock-compatible cache support.
+
+import os
+import json
+import time
+import requests
+
+_CACHE_PATH = os.path.join(os.path.dirname(__file__), "_sherlock_cache.json")
+_CACHE_TTL  = 7 * 24 * 3600  # refresh weekly
+_SHERLOCK_URL = (
+    "https://raw.githubusercontent.com/sherlock-project/sherlock/"
+    "master/sherlock_project/resources/data.json"
+)
+
+
+# ── Our hand-scraped platforms (kept as-is; these are NOT overridden) ─────────
+OUR_PLATFORMS = {
+    "GitHub":         ("https://github.com/{}",                       "status"),
+    "GitLab":         ("https://gitlab.com/{}",                       "status"),
+    "Twitter":        ("https://twitter.com/{}",                      "content:@{}"),
+    "Instagram":      ("https://www.instagram.com/{}/",               "content:\"username\":\"{}\""),
+    "TikTok":         ("https://www.tiktok.com/@{}",                  "content:\"uniqueId\":\"{}\""),
+    "Reddit":         ("https://www.reddit.com/user/{}/about.json",   "content:\"name\":\"{}\""),
+    "YouTube":        ("https://www.youtube.com/@{}",                 "status"),
+    "Twitch":         ("https://www.twitch.tv/{}",                    "content:\"login\":\"{}\""),
+    "Steam":          ("https://steamcommunity.com/id/{}",            "content:steamID"),
+    "Pinterest":      ("https://www.pinterest.com/{}/",               "status"),
+    "Tumblr":         ("https://{}.tumblr.com",                       "status"),
+    "SoundCloud":     ("https://soundcloud.com/{}",                   "status"),
+    "Spotify":        ("https://open.spotify.com/user/{}",            "status"),
+    "Flickr":         ("https://www.flickr.com/people/{}",            "status"),
+    "Vimeo":          ("https://vimeo.com/{}",                        "status"),
+    "DeviantArt":     ("https://www.deviantart.com/{}",               "status"),
+    "Medium":         ("https://medium.com/@{}",                      "status"),
+    "Quora":          ("https://www.quora.com/profile/{}",            "status"),
+    "Keybase":        ("https://keybase.io/{}",                       "content:{}"),
+    "HackerNews":     ("https://hacker-news.firebaseio.com/v0/user/{}.json", "content:\"id\":\"{}\""),
+    "npm":            ("https://www.npmjs.com/~{}",                   "status"),
+    "PyPI":           ("https://pypi.org/user/{}/",                   "status"),
+    "DockerHub":      ("https://hub.docker.com/u/{}",                 "status"),
+    "Patreon":        ("https://www.patreon.com/{}",                  "content:\"vanity\":\"{}\""),
+    "Replit":         ("https://replit.com/@{}",                      "status"),
+    "Codepen":        ("https://codepen.io/{}",                       "status"),
+    "Behance":        ("https://www.behance.net/{}",                  "status"),
+    "Dribbble":       ("https://dribbble.com/{}",                     "status"),
+    "Fiverr":         ("https://www.fiverr.com/{}",                   "status"),
+    "Telegram":       ("https://t.me/{}",                             "content:tgme_page_title"),
+    "Snapchat":       ("https://www.snapchat.com/add/{}",             "content:snapchat.com/add/{}"),
+    "Chess.com":      ("https://api.chess.com/pub/player/{}",         "content:\"username\":"),
+    "Duolingo":       ("https://www.duolingo.com/2017-06-30/users?username={}", "content:\"username\":"),
+    "Lichess":        ("https://lichess.org/api/user/{}",             "content:\"id\":\"{}\""),
+    "Xbox":           ("https://xboxgamertag.com/search/{}",          "status"),
+    "PSN":            ("https://psnprofiles.com/{}",                  "status"),
+    "Roblox":         ("https://www.roblox.com/user.aspx?username={}", "status"),
+    "Minecraft":      ("https://api.mojang.com/users/profiles/minecraft/{}", "content:\"name\":"),
+    "Gravatar":       ("https://www.gravatar.com/{}",                 "status"),
+    "About.me":       ("https://about.me/{}",                         "status"),
+    "Linktree":       ("https://linktr.ee/{}",                        "status"),
+    "Cashapp":        ("https://cash.app/${}",                        "content:cashtag"),
+    "Venmo":          ("https://account.venmo.com/u/{}",              "status"),
+    "GitLab Pages":   ("https://{}.gitlab.io",                        "status"),
+    "HackerOne":      ("https://hackerone.com/{}",                    "status"),
+    "Bugcrowd":       ("https://bugcrowd.com/{}",                     "status"),
+    "Wattpad":        ("https://www.wattpad.com/user/{}",             "status"),
+    "Imgur":          ("https://imgur.com/user/{}",                   "status"),
+    "9GAG":           ("https://9gag.com/u/{}",                       "status"),
+    "Letterboxd":     ("https://letterboxd.com/{}",                   "status"),
+    "Goodreads":      ("https://www.goodreads.com/{}",                "status"),
+    "Slashdot":       ("https://slashdot.org/~{}",                    "status"),
+    "SourceForge":    ("https://sourceforge.net/u/{}/profile/",       "status"),
+    "Trello":         ("https://trello.com/{}",                       "status"),
+    "Codecademy":     ("https://www.codecademy.com/profiles/{}",      "status"),
+    "Freecodecamp":   ("https://www.freecodecamp.org/{}",             "status"),
+}
+
+
+def _sherlock_to_rule(cfg: dict) -> tuple:
+    """Convert a Sherlock platform config to (url_template, check_rule)."""
+    url  = cfg.get("urlProbe") or cfg.get("url", "")
+    disp = cfg.get("url", url)
+    et   = cfg.get("errorType", "status_code")
+
+    if et == "status_code":
+        rule = "status"
+    elif et == "message":
+        msg  = cfg.get("errorMsg", "")
+        rule = f"not_content:{msg[:80]}"
+    elif et == "profilePresence":
+        msg  = cfg.get("errorMsg", "")
+        rule = f"content:{msg[:80]}"
+    elif et == "response_url":
+        bad  = cfg.get("errorUrl", "")
+        rule = f"url_not:{bad[:100]}"
+    else:
+        rule = "status"
+
+    return (url, rule, disp)
+
+
+def load_sherlock(timeout: int = 10) -> dict:
+    """
+    Download Sherlock's data.json (cached weekly).
+    Returns the raw dict keyed by platform name.
+    """
+    if os.path.exists(_CACHE_PATH):
+        if time.time() - os.path.getmtime(_CACHE_PATH) < _CACHE_TTL:
+            try:
+                with open(_CACHE_PATH) as f:
+                    return json.load(f)
+            except Exception:
+                pass
+
+    try:
+        r = requests.get(_SHERLOCK_URL, timeout=timeout,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code == 200:
+            data = r.json()
+            try:
+                with open(_CACHE_PATH, "w") as f:
+                    json.dump(data, f)
+            except Exception:
+                pass
+            return data
+    except Exception:
+        pass
+
+    # Stale cache is better than nothing
+    if os.path.exists(_CACHE_PATH):
+        try:
+            with open(_CACHE_PATH) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def get_platforms(include_sherlock: bool = True) -> dict:
+    """
+    Return the merged platform dict: {name: (probe_url, check_rule, display_url)}.
+
+    Our hand-scraped entries (OUR_PLATFORMS) always take priority over Sherlock.
+    Sherlock entries only get a 2-tuple (url_template, check_rule) — display_url == url_template.
+    """
+    merged = {}
+
+    if include_sherlock:
+        raw = load_sherlock()
+        for name, cfg in raw.items():
+            if not isinstance(cfg, dict):
+                continue
+            url, rule, disp = _sherlock_to_rule(cfg)
+            if not url:
+                continue
+            merged[name] = (url, rule, disp)
+
+    # Our platforms override Sherlock — they have deep scrapers
+    for name, (url, rule) in OUR_PLATFORMS.items():
+        merged[name] = (url, rule, url)
+
+    return merged
+
+
+def get_platform_count(include_sherlock: bool = True) -> int:
+    return len(get_platforms(include_sherlock))
+
+
+
+# Optional local analysis helpers.
+
+import re
+import json
+from pathlib import Path
+import requests
+
+OLLAMA_BASE = "http://localhost:11434"
+_PREFERRED = [
+    "deepseek-r1:14b", "dolphin3:8b", "dolphin3", "llama3.2",
+    "llama3.1", "llama3", "llama2", "deepseek-r1", "deepseek",
+    "mistral", "gemma4:12b", "gemma4", "dolphin", "gemma2:latest",
+    "gemma2", "gemma", "phi3", "phi", "qwen",
+]
+
+
+def list_models():
+    """Return list of available Ollama model names, or [] if Ollama is not running."""
+    try:
+        r = requests.get(f"{OLLAMA_BASE}/api/tags", timeout=3)
+        if r.status_code == 200:
+            return [m["name"] for m in r.json().get("models", [])]
+    except Exception:
+        pass
+    return []
+
+
+def configured_model():
+    """Return the model selected by the project settings, if one is available."""
+    settings_path = Path(__file__).resolve().parent.parent / "settings.json"
+    try:
+        value = json.loads(settings_path.read_text()).get("ai_model")
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def best_model(models=None):
+    """Pick the best available model from the list."""
+    if models is None:
+        models = list_models()
+    if not models:
+        return None
+    configured = configured_model()
+    if configured:
+        for name in models:
+            if name.lower() == configured.lower():
+                return name
+    lower = [m.lower() for m in models]
+    for pref in _PREFERRED:
+        for i, ml in enumerate(lower):
+            if pref in ml:
+                return models[i]
+    return models[0]
+
+
+def analyze_osint(osint_data: dict, model: str = None, stream_callback=None) -> str:
+    """
+    Send collected OSINT data to a local Ollama model for analysis.
+
+    osint_data keys used:
+      query, query_type, found (list of profile dicts),
+      contacts (dict: emails, phones), cascade_usernames
+
+    stream_callback: optional callable(text_chunk) for streaming output.
+    Returns the full response text, or None on failure.
+    """
+    models = list_models()
+    if not models:
+        return None
+    if model is None:
+        model = best_model(models)
+
+    prompt = _build_prompt(osint_data)
+    use_stream = stream_callback is not None
+
+    try:
+        r = requests.post(
+            f"{OLLAMA_BASE}/api/generate",
+            json={"model": model, "prompt": prompt, "stream": use_stream},
+            timeout=180,
+            stream=use_stream,
+        )
+        if r.status_code != 200:
+            return None
+
+        if use_stream:
+            chunks = []
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    chunk = obj.get("response", "")
+                    if chunk:
+                        chunks.append(chunk)
+                        stream_callback(chunk)
+                    if obj.get("done"):
+                        break
+                except Exception:
+                    pass
+            return "".join(chunks)
+        else:
+            return r.json().get("response", "")
+
+    except Exception as exc:
+        return f"[LLM Error: {exc}]"
+
+
+def _build_prompt(data: dict) -> str:
+    lines = [
+        "You are an OSINT analyst. Below is raw data collected about a person from public sources.",
+        "Analyze ALL the data and write a consolidated profile report.",
+        "Only report facts supported by the data. Mark uncertain items with [?].",
+        "Be concise and structured. Do NOT invent information not present in the data.",
+        "",
+        "=== COLLECTED OSINT DATA ===",
+        f"Initial query: {data.get('query', 'unknown')}  (type: {data.get('query_type', 'unknown')})",
+        "",
+    ]
+
+    for entry in data.get("found", []):
+        platform = entry.get("platform", "")
+        username = entry.get("username", "")
+        url = entry.get("url", "")
+        detail = entry.get("detail") or {}
+        lines.append(f"[{platform}]  username: {username}")
+        lines.append(f"  URL: {url}")
+        for k, v in detail.items():
+            if v and k != "links_in_bio":
+                lines.append(f"  {k}: {str(v)[:300]}")
+        bio_links = detail.get("links_in_bio", "")
+        if bio_links:
+            lines.append(f"  linked accounts in bio: {bio_links}")
+        lines.append("")
+
+    contacts = data.get("contacts", {})
+    emails = contacts.get("emails", [])
+    phones = contacts.get("phones", [])
+    if emails:
+        lines.append(f"Extracted emails: {', '.join(emails)}")
+    if phones:
+        lines.append(f"Extracted phone numbers: {', '.join(phones)}")
+
+    cascade = data.get("cascade_usernames", [])
+    if cascade:
+        lines.append(f"Additional usernames discovered via chain discovery: {', '.join(cascade)}")
+
+    intel = data.get("intel", {})
+    breach = intel.get("breach", {})
+    if breach.get("breaches"):
+        lines.append(f"Email breach databases: {', '.join(breach['breaches'][:20])}")
+    rep = breach.get("emailrep", {})
+    if rep.get("reputation"):
+        lines.append(f"Email reputation: {rep['reputation']} | suspicious: {rep.get('suspicious',False)}")
+    if rep.get("profiles"):
+        lines.append(f"Email seen on profiles: {', '.join(rep['profiles'])}")
+    lines += [
+        "",
+        "=== REPORT (write it now) ===",
+        "Produce a clear dossier with these sections:",
+        "1. IDENTITY   — real name (if found), age estimate, gender",
+        "2. USERNAMES  — all confirmed handles per platform",
+        "3. CONTACT    — emails, phone numbers",
+        "4. LOCATION   — cities, countries, regions mentioned",
+        "5. SOCIAL     — follower counts, activity level, notable stats",
+        "6. PERSONAL   — interests, hobbies, lifestyle clues from bios",
+        "7. CONNECTIONS — people mentioned (friends, family, partners)",
+        "8. WORK / EDU  — workplace or school mentions",
+        "9. LINKED ACCS — chain-discovered accounts from bios",
+        "10. CONFIDENCE — reliability of this data and caveats",
+        "",
+    ]
+    return "\n".join(lines)
+
