@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="The native Kaput project. Build it, try a local utility, and follow development.">
+  <meta name="theme-color" content="#101222">
+  <title>Kaput</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="masthead wrap">
+  <a class="brand" href="./"><span aria-hidden="true"></span>Kaput</a>
+  <nav aria-label="Main navigation"><a href="./" aria-current="page">Home</a> <a href="./guide/">Docs</a> <a href="./changelog/">Changelog</a></nav>
+  <a class="source" href="https://github.com/ker0s3ner/Kaput">GitHub</a>
+</header>
+<main id="main" class="wrap">
+<section class="hero">
+  <div class="hero-copy">
+    <h1>Kaput<span>.</span></h1>
+    <p>A native toolkit with a macOS desktop app and command-line editions in Rust, C++, and OCaml.</p>
+    <div class="actions"><a class="button primary" href="guide/">Read the docs</a><a class="button secondary" href="changelog/">See what changed</a></div>
+  </div>
+  <figure class="terminal">
+    <figcaption><i aria-hidden="true"></i> kaput <span>Rust CLI</span></figcaption>
+    <pre><code><span class="prompt">$</span> kaput --base64 hello
+<span class="output">aGVsbG8=</span></code></pre>
+  </figure>
+</section>
+<section class="overview" aria-labelledby="platforms">
+  <h2 id="platforms">Build for your platform</h2>
+  <dl class="platforms">
+    <div><dt><a href="guide/#macos">macOS</a></dt><dd>Desktop app and CLI for Apple silicon and Intel.</dd></div>
+    <div><dt><a href="guide/#linux">Linux</a></dt><dd>Build the native command-line tools from source.</dd></div>
+    <div><dt><a href="guide/#windows">Windows</a></dt><dd>Build the Rust and C++ CLIs with the MSVC toolchain.</dd></div>
+  </dl>
+</section>
+<section class="latest">
+  <div><h2>The native rewrite</h2><p>The November 27 update added three native CLIs and a SwiftUI desktop app that bundles the Rust CLI.</p></div>
+  <a href="changelog/#native">Read the update</a>
+</section>
+</main>
+<footer class="footer wrap"><span>Kaput</span><a href="https://github.com/ker0s3ner/Kaput/issues">Report an issue</a></footer>
+</body>
+</html>
