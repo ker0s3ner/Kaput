@@ -65,3 +65,7 @@ credentials.txt
 .cloud-attachments/
 .freebuff/
 CHAT_TRANSCRIPT.md
+
+# Native build output
+native/rust/target/
+native/ocaml/_build/
