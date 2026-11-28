@@ -3,24 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Build and run the native Kaput edition on macOS, Linux, or Windows.">
-  <meta name="theme-color" content="#101222">
-  <title>Docs · Kaput</title>
-  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <meta name="description" content="Build and run Kaput on macOS, Linux, or Windows.">
+  <title>Docs | Kaput</title>
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
-<a class="skip" href="#main">Skip to content</a>
-<header class="masthead wrap">
-  <a class="brand" href="../"><span aria-hidden="true"></span>Kaput</a>
-  <nav aria-label="Main navigation"><a href="../">Home</a> <a href="../guide/" aria-current="page">Docs</a> <a href="../changelog/">Changelog</a></nav>
-  <a class="source" href="https://github.com/ker0s3ner/Kaput">GitHub</a>
-</header>
-<main id="main" class="wrap">
-<header class="page-intro"><h1>Docs<span>.</span></h1><p>Build Kaput from source and try the native edition.</p></header>
-<div class="reading">
-  <nav class="contents" aria-label="On this page"><a href="#macos">macOS</a><a href="#linux">Linux</a><a href="#windows">Windows</a><a href="#first-run">First run</a><a href="#utilities">Local utilities</a></nav>
-  <div class="article">
+  <nav aria-label="Main navigation">
+    <a href="../">Home</a>
+    <a href="../app/">macOS app</a>
+    <a href="../guide/" aria-current="page">Docs</a>
+    <a href="../changelog/">Changelog</a>
+    <a href="https://github.com/ker0s3ner/Kaput">GitHub</a>
+  </nav>
+  <hr>
+  <main>
+<h1>Build and run Kaput</h1>
+  <nav aria-label="On this page"><a href="#macos">macOS</a><a href="#linux">Linux</a><a href="#windows">Windows</a><a href="#first-run">First run</a><a href="#utilities">Local utilities</a></nav>
     <p>Run the build commands from the root of your Kaput checkout. The native edition is a staged rewrite of the legacy Python application.</p>
     <section id="macos"><h2>macOS</h2><p>Install Xcode Command Line Tools, Rust and CMake. Build the desktop app for your Mac with:</p>
     <pre><code>./scripts/build-macos.sh</code></pre>
@@ -36,14 +34,13 @@ dune exec ./bin/main.exe</code></pre></section>
     <section id="windows"><h2>Windows</h2><p>Install Visual Studio Build Tools with the C++ workload and CMake, plus Rust with the MSVC toolchain. Run the build script in Developer PowerShell.</p>
     <pre><code>.&#92;windows&#92;build.ps1</code></pre>
     <p>The script prints the locations of the Rust and C++ executables. For OCaml, install OCaml and Dune through opam and run <code>dune build</code> from <code>native/ocaml</code>.</p></section>
-    <section id="first-run"><h2>First run</h2><p>Launch the app or run your CLI without arguments. The setup prompt accepts a blank default target. The Rust CLI stores settings in <code>~/.config/kaput/settings.conf</code> on Unix and <code>%APPDATA%&#92;Kaput&#92;settings.conf</code> on Windows when APPDATA is available.</p></section>
+    <section id="first-run"><h2>First run</h2><p>For the desktop workflow, see <a href="../app/">the macOS app</a>.</p><p>Launch the app or run your CLI without arguments. The setup prompt accepts a blank default target. The Rust CLI stores settings in <code>~/.config/kaput/settings.conf</code> on Unix and <code>%APPDATA%&#92;Kaput&#92;settings.conf</code> on Windows when APPDATA is available.</p></section>
     <section id="utilities"><h2>Local utilities</h2><p>Use the Rust executable’s path in place of <code>kaput</code> if it is outside your PATH.</p>
     <pre><code>kaput --base64 hello
 kaput --sha256 hello</code></pre>
     <p>Base64 converts text to an encoded form. SHA-256 returns a fixed-length digest and is available in the Rust CLI and macOS app.</p></section>
-  </div>
-</div>
-</main>
-<footer class="footer wrap"><span>Kaput</span><a href="https://github.com/ker0s3ner/Kaput/issues">Report an issue</a></footer>
+  </main>
+  <hr>
+  <footer><a href="https://github.com/ker0s3ner/Kaput/issues">Report an issue</a></footer>
 </body>
 </html>

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A tour of the Kaput desktop app and its tools.">
+  <title>macOS app | Kaput</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <nav aria-label="Main navigation">
+    <a href="../">Home</a>
+    <a href="../app/" aria-current="page">macOS app</a>
+    <a href="../guide/">Docs</a>
+    <a href="../changelog/">Changelog</a>
+    <a href="https://github.com/ker0s3ner/Kaput">GitHub</a>
+  </nav>
+  <hr>
+  <main>
+<h1>The macOS app</h1>
+<p>Kaput opens to a research console with fields for a host, ports, and text. Each tool prints its result in the output pane. The first-run screen lets you save an optional default host, which the console fills in the next time you open it.</p>
+
+<h2>What the tools tell you</h2>
+<dl>
+  <dt>DNS lookup</dt>
+  <dd>Shows the IP addresses your system resolves for a hostname. This helps you check which addresses a name points to.</dd>
+  <dt>TCP port check</dt>
+  <dd>Reports whether Kaput could establish a TCP connection. A closed/filtered result can mean a service is stopped or a connection is blocked. Use it on systems you own or have permission to assess.</dd>
+  <dt>SHA-256</dt>
+  <dd>Calculates a 64-character hexadecimal digest of the text you entered. You can compare digests to check whether two text inputs match.</dd>
+  <dt>Base64 encode</dt>
+  <dd>Converts the text to Base64. For example, entering <code>hello</code> and selecting <strong>Base64 encode</strong> returns <code>aGVsbG8=</code>. Anyone can decode Base64 back to the original text.</dd>
+</dl>
+
+<h2>How the desktop and CLI fit together</h2>
+<p>The macOS interface is built with AppKit. Each button runs the bundled Rust CLI and displays its output. The other native editions run in the terminal.</p>
+<p><a href="../guide/#macos">Build the macOS app</a> for Apple silicon or Intel.</p>
+  </main>
+  <hr>
+  <footer><a href="https://github.com/ker0s3ner/Kaput/issues">Report an issue</a></footer>
+</body>
+</html>
